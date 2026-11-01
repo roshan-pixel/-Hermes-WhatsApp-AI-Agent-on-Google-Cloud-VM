@@ -1772,7 +1772,7 @@ const STATUS_RE = /^\s*(\/?status|\/?ping|\/?health)[.!?,]*\s*$/i;
 const DRIVE_FOLDER_URL = 'https://drive.google.com/drive/folders/1g_P5pR04n6VDqO1iZQGYfJf-Pvj8T05r';
 
 function isInstantCommand(text) {
-    return [RESET_RE, DRIVE_RE, HELP_RE, STATUS_RE, /^\s*\/(broadcast|confirm|cancel|report|done)\b/i].some(re => re.test(text || ''));
+    return [RESET_RE, DRIVE_RE, HELP_RE, STATUS_RE, /^\s*\/jvvnl\b/i, /^\s*\/(broadcast|confirm|cancel|report|done)\b/i].some(re => re.test(text || ''));
 }
 
 function formatUptime(totalSeconds) {
@@ -1881,6 +1881,13 @@ function reloadMailAssistant() {
     mailAssistant = require('./mailAssistant').createMailAssistant(mailDeps);
     console.log('[MAIL] Reloaded.');
 }
+
+// JVVNL anonymous bill fetcher (/jvvnl): pick SDO -> last 5-6 digits of K -> bill PDF short link
+const jvvnl = require('./jvvnl').createJvvnl({
+    uploadToCOS,
+    makeShortLink,
+    PUBLIC_BASE_URL,
+});
 // Swap in new reportBot.js code without restarting (a restart kills the WhatsApp browser and can unlink the session)
 function reloadReportBot() {
     const old = reportBot;
@@ -2016,6 +2023,13 @@ async function handleIncomingMessage(msg, opts = {}) {
     }
     if (!hasMedia && DRIVE_RE.test(incomingText)) {
         await msg.reply(`📁 *Your Cloud Vault*\n${COS_ENABLED ? VAULT_URL : DRIVE_FOLDER_URL}`);
+        await goOffline(null);
+        return;
+    }
+    // JVVNL bill fetcher: /jvvnl or an active pick-SDO/serial session
+    if (!hasMedia && (jvvnl.isCommand(incomingText) || jvvnl.active(sender))) {
+        const reply = await jvvnl.handle(sender, incomingText);
+        if (reply) await msg.reply(reply);
         await goOffline(null);
         return;
     }
