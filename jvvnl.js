@@ -1,8 +1,30 @@
-// jvvnl.js — anonymous Bijli Mitra (JVVNL) bill fetcher for Hermes WhatsApp agent.
+﻿// jvvnl.js â€” anonymous Bijli Mitra (JVVNL) bill fetcher for Hermes WhatsApp agent.
 // Flow: /jvvnl -> pick SDO (7 digits) -> last 5-6 digits of K -> bill PDF -> COS short link.
 // Read-only public endpoints, no credentials. Authorized-engagement use only.
 'use strict';
 const crypto = require('crypto');
+const https = require('https');
+// fetch() needs Node >= 18 â€” minimal https fallback for older runtimes
+const _fetch = (typeof fetch === 'function')
+  ? fetch
+  : ((url, opts = {}) => new Promise((resolve, reject) => {
+      const req = https.request(new URL(url), { method: 'GET', headers: opts.headers || {} }, res => {
+        const chunks = [];
+        res.on('data', c => chunks.push(c));
+        res.on('end', () => {
+          const b = Buffer.concat(chunks);
+          resolve({
+            ok: res.statusCode >= 200 && res.statusCode < 300,
+            status: res.statusCode,
+            headers: new Map(Object.entries(res.headers).map(([k, v]) => [k, Array.isArray(v) ? v.join(',') : v])),
+            text: async () => b.toString('utf8'),
+            arrayBuffer: async () => b.buffer.slice(b.byteOffset, b.byteOffset + b.length),
+          });
+        });
+      });
+      req.on('error', reject);
+      req.end();
+    }));
 require('./jvvnl-hashids'); // sets globalThis.Hashids (verified: 210474047291 <-> QlK5alGg)
 const SALT = '9vZkqYw1QhX3lB2z+7tHhA6pWm9rJcF0yDqzXnVb5gU=';
 const KEY = Buffer.from('1234567890abcdef');
@@ -36,7 +58,7 @@ function sdoList() {
   return lines.join('\n');
 }
 async function lookupAccno(k) {
-  const r = await fetch(LOOKUP + H.encode(parseInt(k, 10)), {
+  const r = await _fetch(LOOKUP + H.encode(parseInt(k, 10)), {
     headers: { 'User-Agent': UA, 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
   });
   const t = (await r.text()).trim();
@@ -54,20 +76,20 @@ async function fetchBill(acc, month, sdo, tariff) {
     '&billMonth=' + encodeURIComponent(encP(month)) +
     '&sdocode=' + encodeURIComponent(encP(sdo)) +
     '&tariffCode=' + encodeURIComponent(encP(tariff));
-  const r = await fetch(url, { headers: { 'User-Agent': UA } });
+  const r = await _fetch(url, { headers: { 'User-Agent': UA } });
   const buf = Buffer.from(await r.arrayBuffer());
   const ct = (r.headers.get('content-type') || '').toLowerCase();
   if (r.ok && (ct.includes('pdf') || buf.slice(0, 5).toString('latin1') === '%PDF-')) return buf;
   return null;
 }
 function sdoListText() {
-  return '📋 Live SDO codes (122):\n' + sdoList() + '\n\nSend one to continue, or *cancel*.';
+  return 'ðŸ“‹ Live SDO codes (122):\n' + sdoList() + '\n\nSend one to continue, or *cancel*.';
 }
 async function finish(sender, sdo, serial, deps) {
   const k = sdo + serial.padStart(5, '0');
   const last = RATE.get(sender) || 0;
   if (Date.now() - last < 60 * 1000) {
-    return '⏳ One fetch per minute — try again in a moment.';
+    return 'â³ One fetch per minute â€” try again in a moment.';
   }
   RATE.set(sender, Date.now());
   let acc = '', name = '', tariff = '1000XA';
@@ -75,7 +97,7 @@ async function finish(sender, sdo, serial, deps) {
     ({ acc, name, tariff } = await lookupAccno(k));
   } catch (e) {
     sessions.delete(sender);
-    return '❌ ' + (e.message || e) + '\n/jvvnl to start over.';
+    return 'âŒ ' + (e.message || e) + '\n/jvvnl to start over.';
   }
   let buf = null;
   for (const m of MONTHS) {
@@ -84,7 +106,7 @@ async function finish(sender, sdo, serial, deps) {
   }
   if (!buf) {
     sessions.delete(sender);
-    return '❌ No bill PDF found for K *' + k + '* (A/C ' + acc + ') in the last 3 months.';
+    return 'âŒ No bill PDF found for K *' + k + '* (A/C ' + acc + ') in the last 3 months.';
   }
   let link = '';
   try {
@@ -92,12 +114,12 @@ async function finish(sender, sdo, serial, deps) {
     await deps.uploadToCOS(buf, objectKey, 'application/pdf');
     link = deps.PUBLIC_BASE_URL + '/f/' + deps.makeShortLink(objectKey);
   } catch (e) {
-    return '✅ Bill downloaded (' + buf.length + ' bytes) but hosting failed: ' + (e.message || e);
+    return 'âœ… Bill downloaded (' + buf.length + ' bytes) but hosting failed: ' + (e.message || e);
   }
   sessions.delete(sender);
-  return '✅ *Bill ready* — tap to view:\n' + link +
+  return 'âœ… *Bill ready* â€” tap to view:\n' + link +
     '\n\nK: *' + k + '*' + (name ? '\nName: ' + name.trim() : '') + '\nA/C: ' + acc +
-    '\n\n(_anonymous fetch — no login was used_)';
+    '\n\n(_anonymous fetch â€” no login was used_)';
 }
 
 function isCommand(t) { return /^\s*\/jvvnl\b/i.test(t || ''); }
@@ -113,10 +135,10 @@ async function handle(sender, text, deps) {
       return finish(sender, rest.slice(0, 7), rest.slice(7), deps);
     }
     sessions.set(sender, { stage: 'sdo', ts: Date.now() });
-    return '⚡ *JVVNL bill fetch* (no login)\n' +
-      'Step 1/2 — send the *7-digit SDO code*\n' +
-      'e.g. *2104730* (62%) · *2115340* (63%) · *2104740* (47%)\n' +
-      'Send *list* for all 122 live codes · *cancel* to exit.';
+    return 'âš¡ *JVVNL bill fetch* (no login)\n' +
+      'Step 1/2 â€” send the *7-digit SDO code*\n' +
+      'e.g. *2104730* (62%) Â· *2115340* (63%) Â· *2104740* (47%)\n' +
+      'Send *list* for all 122 live codes Â· *cancel* to exit.';
   }
   if (s && /^(list|all)$/i.test(t)) return sdoListText();
   if (s && /^(cancel|exit|stop)$/i.test(t)) {
@@ -128,12 +150,12 @@ async function handle(sender, text, deps) {
       return 'Send the *7-digit SDO code* (e.g. *2104730*), *list* for all codes, or *cancel*.';
     }
     sessions.set(sender, { stage: 'serial', sdo: t, ts: Date.now() });
-    return 'SDO *' + t + '* selected ✓' + (LIVE.has(t) ? '' : ' (⚠ not in verified live list — trying anyway)') +
-      '\nStep 2/2 — send the *last 5–6 digits* of the K number (e.g. *47291*).';
+    return 'SDO *' + t + '* selected âœ“' + (LIVE.has(t) ? '' : ' (âš  not in verified live list â€” trying anyway)') +
+      '\nStep 2/2 â€” send the *last 5â€“6 digits* of the K number (e.g. *47291*).';
   }
   if (s && s.stage === 'serial') {
     if (!/^\d{5,6}$/.test(t)) {
-      return 'Send the *last 5–6 digits* of the K number (e.g. *47291*), or *cancel*.';
+      return 'Send the *last 5â€“6 digits* of the K number (e.g. *47291*), or *cancel*.';
     }
     return finish(sender, s.sdo, t, deps);
   }
