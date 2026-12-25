@@ -7,7 +7,8 @@ const path = require('path');
 const inboxService = require('./inboxService');
 
 const STATE_FILE_DEFAULT = path.join(__dirname, 'data', 'inbox-state.json');
-const TRIAGE_TTL_MS = 2 * 60 * 60 * 1000;
+const TRIAGE_TTL_MS = 12 * 60 * 60 * 1000;
+const OWNER_SURFACE_KEY = 'owner';
 const MAX_REPLY_CHARS = 1400;
 
 const FETCH_RE = /^\s*(?:\/(?:mail|inbox)|check(?:\s+my)?\s+(?:e-?mails?|mails?|inbox)|fetch(?:\s+my)?\s+(?:e-?mails?|mails?|inbox)|(?:what|which)\s+(?:e-?mails?|mails?)\s+need(?:s)?\s+action|any\s+new\s+(?:kyc|dispatch|inbox|e-?mails?|mails?)|(?:show|read|open)\s+(?:my\s+)?(?:inbox|e-?mails?|mails?)|inbox(?:\s+triage)?|mail\s+triage)\b/i;
@@ -144,17 +145,27 @@ function createMailInbox(deps) {
         } catch (e) { console.warn('[INBOX] could not save state:', e.message); }
     }
 
-    function getLast(sender) {
-        const row = state.last[sender];
+    function readLast(key) {
+        const row = state.last[key];
         if (!row || Date.now() - row.ts > TRIAGE_TTL_MS) {
-            if (row) { delete state.last[sender]; save(); }
+            if (row) { delete state.last[key]; save(); }
             return null;
         }
         return row;
     }
+    function getLast(sender) {
+        return readLast(sender) || (sender !== OWNER_SURFACE_KEY ? readLast(OWNER_SURFACE_KEY) : null);
+    }
     function putLast(sender, payload) {
-        state.last[sender] = { ...payload, ts: Date.now() };
+        const row = { ...payload, ts: Date.now() };
+        state.last[sender] = row;
+        state.last[OWNER_SURFACE_KEY] = row;
         save();
+    }
+    function rememberSurfaced(messages, triage) {
+        const list = Array.isArray(messages) ? messages : [];
+        if (mailAssistant && mailAssistant.rememberInboxMails) mailAssistant.rememberInboxMails(OWNER_SURFACE_KEY, list);
+        putLast(OWNER_SURFACE_KEY, { messages: list, triage: triage || { items: [] } });
     }
 
     function isFetchCommand(text) {
@@ -291,7 +302,7 @@ Rules:
         return false;
     }
 
-    return { handle, isFetchCommand, getLast, formatTriage, formatInspect, heuristicTriage };
+    return { handle, isFetchCommand, getLast, rememberSurfaced, formatTriage, formatInspect, heuristicTriage, runTriage };
 }
 
 module.exports = {

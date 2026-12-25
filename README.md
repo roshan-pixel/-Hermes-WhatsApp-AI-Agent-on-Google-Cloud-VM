@@ -27,6 +27,7 @@ The agent operates with **zero phone dependency** (runs 24/7 without the physica
 * **Reliability**: graceful shutdown (closes the WhatsApp client cleanly), leftover Chrome cleanup, token usage logging (`[DeepSeek tokens]`).
 * **Security**: no API keys in the code (everything comes from `.env`), runtime data and sessions are git-ignored.
 * **Gmail inbox reading & action triage** (`inboxService.js`, `mailInbox.js`, dependency `imapflow`): the owner can say *check my mail*, *fetch my emails*, *what mails need action*, or `/inbox`. Hermes reads the latest Primary/INBOX messages over IMAP with the existing `GMAIL_USER` + `GMAIL_APP_PASSWORD` (read-only: `EXAMINE` + `BODY.PEEK[]`, so mail is not marked read, archived, or deleted), skips noisy promotions/social where practical, and replies with a short action list (person, DS ID / order number, date, next step). *show #1* inspects a thread; *draft a reply to #1* opens the existing `mailAssistant.js` preview card and still sends only after *Yes*. Enable IMAP in Gmail settings. Optional `.env`: `GMAIL_INBOX_LIMIT` (default 25), `GMAIL_INBOX_QUERY`.
+* **Owner mail schedules** (`mailScheduler.js`): once each morning in IST (default **08:00**, `GMAIL_MORNING_BRIEF_TIME`, toggle `GMAIL_MORNING_BRIEF_ENABLED`) Hermes WhatsApps a brief of only important/actionable mail and stays quiet if there is none. Every 2 hours (`GMAIL_UPDATE_INTERVAL_HOURS`, toggle `GMAIL_UPDATES_ENABLED`) it checks for new messages since the last IMAP UID and stays quiet if nothing arrived. The cursor is stored in git-ignored `data/inbox-cursor.json`; first boot seeds the current latest UID so old mail is not flooded. Timers start when WhatsApp is ready and stop on graceful shutdown. Follow-ups (`show #1`, `draft a reply to #1`) still work.
 
 
 | Version / Commit | Focus Area | Architectural Impact & Summary |
@@ -44,6 +45,7 @@ The agent operates with **zero phone dependency** (runs 24/7 without the physica
 | **`v1.3.0`** | **Tri-Cloud Engine (Vision + Speech + Cloud Vault)** | Unblocked & configured Google Cloud Vision API, integrated Google Cloud Speech-to-Text API for WhatsApp voice notes (Hindi/Hinglish/English support), and connected Google Cloud Storage Vault (`hermes-whatsapp-vault-390608`) for automatic media persistence. |
 | **`v1.4.0`** | **Autonomous WhatsApp Email Dispatch & AI Polishing** | Integrated 24/7 autonomous email sending from WhatsApp via Gmail SMTP (`sgarmy200@gmail.com`), intelligent AI message polishing (translates rough Hindi/Hinglish/English notes into professional executive emails), multi-turn draft state (asks for recipient email if missing and remembers draft across messages), and Cloud Vault attachment linking. |
 | **inbox triage** | **Gmail inbox reading & action triage** | Owner-only WhatsApp commands fetch recent Primary inbox mail over IMAP (`imapflow`) with the existing App Password, summarise what needs action, and hand replies to the draft-preview-and-confirm mail assistant. Fetching is read-only and never marks mail as read. |
+| **mail schedules** | **Morning brief & 2-hour Gmail updates** | Owner-only WhatsApp alerts: 08:00 IST important-mail brief, plus incremental new-mail updates every 2 hours. UID cursor in `data/`; first boot does not flood old mail; quiet when there is nothing to report. |
 
 ---
 
@@ -444,6 +446,10 @@ BOT_NAME=Hermes AI
 # Gmail (SMTP send + read-only IMAP inbox). App Password only; enable IMAP in Gmail.
 GMAIL_USER=your_gmail_address_here
 GMAIL_APP_PASSWORD=your_gmail_app_password_here
+GMAIL_MORNING_BRIEF_ENABLED=true
+GMAIL_MORNING_BRIEF_TIME=08:00
+GMAIL_UPDATES_ENABLED=true
+GMAIL_UPDATE_INTERVAL_HOURS=2
 ```
 
 ---

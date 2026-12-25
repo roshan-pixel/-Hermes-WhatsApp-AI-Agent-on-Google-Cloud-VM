@@ -26,6 +26,8 @@ const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const NOISY_LABELS = new Set(['CATEGORY_PROMOTIONS', '\\CATEGORY_PROMOTIONS', 'CATEGORY_SOCIAL', '\\CATEGORY_SOCIAL']);
 const NOISY_FROM = /\b(noreply|no-reply|donotreply|do-not-reply|newsletter|mailer-daemon|notifications?@|promo|marketing)\b/i;
 const ACTION_HINT = /\b(kyc|reject(?:ed|ion)?|dispatch|pending|urgent|asap|correction|deactivat|invoice|bill|order|please\s+(?:reply|confirm|approve|update)|waiting|action\s+required|id\s*card)\b/i;
+const IMPORTANT_HINT = /\b(kyc|reject(?:ed|ion)?|approv(?:e|ed|al)|dispatch|pending|urgent|asap|correction|deactivat|invoice|bill|order|support|please\s+(?:reply|confirm|approve|update)|waiting|action\s+required|id\s*card|awpl|asclepius)\b/i;
+const AUTOMATED_FROM = /\b(noreply|no-reply|donotreply|do-not-reply|notification|newsletter|mailer-daemon|updates@|news@|promo|marketing|calendar-notification|no\.reply)\b/i;
 
 function creds() {
     const user = process.env.GMAIL_USER || GMAIL_USER;
@@ -185,6 +187,16 @@ function isNoisy(msg) {
     return false;
 }
 
+function isImportantMail(msg) {
+    if (!msg || isNoisy(msg) || msg.mine) return false;
+    const hay = `${msg.subject || ''} ${msg.snippet || ''} ${msg.text || ''}`;
+    if (IMPORTANT_HINT.test(hay)) return true;
+    const from = `${msg.fromName || ''} ${msg.fromEmail || ''} ${msg.from || ''}`;
+    if (AUTOMATED_FROM.test(from) || NOISY_FROM.test(from)) return false;
+    // Real people writing in, even without a KYC/dispatch keyword.
+    return Boolean((msg.fromName && String(msg.fromName).trim().length > 1) || (msg.fromEmail && msg.fromEmail.includes('@')));
+}
+
 function snippetOf(text, n = 420) {
     return String(text || '').replace(/\s+/g, ' ').trim().slice(0, n);
 }
@@ -228,6 +240,70 @@ function createImapClient({ user, pass } = creds()) {
         auth: { user, pass },
         logger: false,
         emitLogs: false
+    });
+}
+
+async function withReadOnlyInbox(opts, fn) {
+    const { user, pass } = { ...creds(), ...opts };
+    if (!pass) throw new Error('GMAIL_APP_PASSWORD is not set in .env');
+    const createClient = opts.createClient || createImapClient;
+    const client = createClient({ user, pass });
+    await client.connect();
+    const lock = await client.getMailboxLock('INBOX', MAILBOX_LOCK);
+    try {
+        return await fn(client, user);
+    } finally {
+        try { lock.release(); } catch (_) { /* ignore */ }
+        try { await client.logout(); } catch (_) { try { client.close(); } catch (__) { /* ignore */ } }
+    }
+}
+
+async function listInboxUids(client) {
+    let uids = [];
+    try { uids = await client.search({ all: true }, { uid: true }) || []; } catch (_) { uids = []; }
+    return [...uids].map(Number).filter(n => n > 0).sort((a, b) => a - b);
+}
+
+async function getLatestUid(opts = {}) {
+    return withReadOnlyInbox(opts, async (client) => {
+        const next = client.mailbox && Number(client.mailbox.uidNext);
+        if (next > 1) return next - 1;
+        const uids = await listInboxUids(client);
+        return uids.length ? uids[uids.length - 1] : 0;
+    });
+}
+
+async function fetchUidList(client, user, uids) {
+    if (!uids.length) return [];
+    const out = [];
+    for await (const msg of client.fetch(uids, FETCH_QUERY, FETCH_OPTIONS)) {
+        out.push(normalizeFetched(msg, user));
+    }
+    return out;
+}
+
+/**
+ * Fetch messages with UID greater than sinceUid. Read-only; advances nothing on the server.
+ * @returns {Promise<{messages: Array, latestUid: number, newUids: number[]}>}
+ */
+async function fetchSinceUid(sinceUid, opts = {}) {
+    const since = Math.max(0, Number(sinceUid) || 0);
+    return withReadOnlyInbox(opts, async (client, user) => {
+        let uids = [];
+        try {
+            uids = await client.search({ uid: `${since + 1}:*` }, { uid: true }) || [];
+        } catch (_) {
+            uids = [];
+        }
+        if (!uids.length) {
+            const all = await listInboxUids(client);
+            uids = all.filter(u => u > since);
+        }
+        uids = [...uids].map(Number).filter(u => u > since).sort((a, b) => a - b);
+        const latestUid = uids.length ? uids[uids.length - 1] : since;
+        const fetched = await fetchUidList(client, user, uids);
+        fetched.sort((a, b) => String(b.date).localeCompare(String(a.date)) || (b.uid - a.uid));
+        return { messages: fetched, latestUid, newUids: uids };
     });
 }
 
@@ -284,9 +360,12 @@ function compactForPrompt(messages) {
 
 module.exports = {
     fetchRecentInbox,
+    fetchSinceUid,
+    getLatestUid,
     parseRawMessage,
     normalizeFetched,
     isNoisy,
+    isImportantMail,
     compactForPrompt,
     snippetOf,
     addrsIn,

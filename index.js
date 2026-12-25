@@ -1178,6 +1178,7 @@ let currentQR = null;
 let currentQRDataUrl = null;
 let currentQRSVG = null;
 let clientStatus = 'STARTING';
+let mailScheduler = null;
 
 function getCurrentISTContext() {
     const now = new Date();
@@ -1643,6 +1644,7 @@ client.on('ready', async () => {
         console.log('[PRESENCE] WhatsApp presence set to UNAVAILABLE (anti-ban reactive mode).');
     } catch(e) {}
     setTimeout(() => reportBot.resolveMemberLids().catch(e => console.warn('[REPORT BOT] id lookup failed:', e.message)), 20000);
+    if (mailScheduler) mailScheduler.start().catch(e => console.warn('[MAIL SCHED] start failed:', e.message));
 });
 
 // Reactive presence: stop typing indicator and go offline right after a reply is sent.
@@ -1703,6 +1705,7 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
         if (shuttingDown) return;
         shuttingDown = true;
         console.log(`[SHUTDOWN] ${sig} received, closing WhatsApp client...`);
+        try { if (mailScheduler) mailScheduler.stop(); } catch (_) { /* ignore */ }
         try { await Promise.race([client.destroy(), new Promise(r => setTimeout(r, 6000))]); } catch (_) { /* ignore */ }
         process.exit(0);
     });
@@ -1713,9 +1716,9 @@ client.on('disconnected', (reason) => {
     console.warn('[DISCONNECTED] Client was disconnected:', reason);
 });
 
-// ─── PROACTIVE SCHEDULER: DISABLED ───
-// All automated/scheduled proactive messages (6:00 AM morning & 3:00 PM lunch) have been completely removed.
-// The bot now operates strictly in reactive mode: it ONLY replies when messages are received.
+// ─── MAIL SCHEDULES (owner-only) ───
+// Morning important-mail brief and 2-hour Gmail updates are started from client 'ready' via mailScheduler.
+// Other unsolicited greetings stay disabled; WhatsApp replies otherwise remain reactive.
 
 const pendingBuffers = new Map(); // sender -> { timeout, texts: [], lastMsg }
 const lastMediaStore = new Map();  // sender -> { storageInfo, timestamp } — remembers last upload for 10 minutes
@@ -1900,6 +1903,20 @@ function reloadMailInbox() {
     mailInbox = require('./mailInbox').createMailInbox(mailInboxDeps);
     console.log('[INBOX] Reloaded.');
 }
+
+mailScheduler = require('./mailScheduler').createMailScheduler({
+    generateAIReply,
+    ownerChat: '257487752175866@lid',
+    sendOwner: (chat, text) => client.sendMessage(chat, text),
+    mailInbox: {
+        rememberSurfaced: (messages, triage) => {
+            mailInbox.rememberSurfaced(messages, triage);
+            if (mailAssistant && mailAssistant.rememberInboxMails) {
+                mailAssistant.rememberInboxMails('257487752175866@lid', messages);
+            }
+        }
+    }
+});
 
 // JVVNL anonymous bill fetcher (/jvvnl): pick SDO -> last 5-6 digits of K -> bill PDF short link
 const jvvnl = require('./jvvnl').createJvvnl({
@@ -2459,6 +2476,25 @@ const server = http.createServer(async (req, res) => {
             if (pathname === '/admin/reload-report') { reloadReportBot(); return send(200, { ok: true, members: reportBot.memberCount() }); }
             if (pathname === '/admin/reload-mail') { reloadMailAssistant(); return send(200, { ok: true }); }
             if (pathname === '/admin/reload-inbox') { reloadMailInbox(); return send(200, { ok: true }); }
+            if (pathname === '/admin/reload-mail-sched') {
+                try { if (mailScheduler) mailScheduler.stop(); } catch (_) { /* ignore */ }
+                delete require.cache[require.resolve('./mailScheduler')];
+                mailScheduler = require('./mailScheduler').createMailScheduler({
+                    generateAIReply,
+                    ownerChat: '257487752175866@lid',
+                    sendOwner: (chat, text) => client.sendMessage(chat, text),
+                    mailInbox: {
+                        rememberSurfaced: (messages, triage) => {
+                            mailInbox.rememberSurfaced(messages, triage);
+                            if (mailAssistant && mailAssistant.rememberInboxMails) {
+                                mailAssistant.rememberInboxMails('257487752175866@lid', messages);
+                            }
+                        }
+                    }
+                });
+                if (clientStatus === 'CONNECTED') mailScheduler.start().catch(e => console.warn('[MAIL SCHED] start failed:', e.message));
+                return send(200, { ok: true });
+            }
             if (pathname === '/admin/chats') {
                 const q = String(parsedUrl.query.q || '').toLowerCase();
                 const chats = await client.getChats();
