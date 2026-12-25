@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "dotenv": "^16.4.5",
+    "imapflow": "^2.15.2",
     "nodemailer": "^10.0.12",
     "qrcode": "^1.5.3",
     "qrcode-terminal": "^0.12.0",

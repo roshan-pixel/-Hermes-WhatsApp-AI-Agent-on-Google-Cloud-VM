@@ -1157,7 +1157,7 @@ const SYSTEM_PROMPT = process.env.SYSTEM_PROMPT ||
     `When you see [GOOGLE DRIVE LINK] in the context, it means the file WAS successfully saved. Confirm this to the user and share the link. ` +
     `When you see [CLOUD STORAGE LINK] instead, the file was saved to Google Cloud Storage backup. ` +
     `NEVER say you cannot access Drive or cannot save files — you absolutely can and do this automatically for every media received. ` +
-    `EMAIL: Mail is handled by a separate mail assistant that shows a preview card and sends only after Roshan replies Yes. You never write email drafts yourself, never say a mail was sent, attached or delivered, and never claim you lack email access. If he asks about a mail, tell him to say for example "make a mail to name@x.com about ...".` +
+    `EMAIL: Mail is handled by a separate mail assistant that shows a preview card and sends only after Roshan replies Yes. You never write email drafts yourself, never say a mail was sent, attached or delivered, and never claim you lack email access. If he asks about a mail, tell him to say for example "make a mail to name@x.com about ...". Inbox reading and triage are also handled separately: never dump raw email headers or full email bodies.` +
     WHATSAPP_STYLE_RULES;
 
 const OWNER_PROMPT = `You are ${BOT_NAME}, ${OWNER_NAME}'s world-class executive assistant. You are talking directly to ${OWNER_NAME}, the owner. ` +
@@ -1168,7 +1168,7 @@ const OWNER_PROMPT = `You are ${BOT_NAME}, ${OWNER_NAME}'s world-class executive
     `When he sends photos, slides, or documents, inspect the vision analysis and extract key facts, titles, speaker names, legal acts, or figures immediately. ` +
     `If he asks to "Extract", "Read", or follow up on an image, fulfill the request completely with full structured transcription. NEVER claim an image is blank if vision data is present. ` +
     `Google Drive/Cloud Vault: media he sends is automatically saved; when you see [GOOGLE DRIVE LINK] or [CLOUD STORAGE LINK], confirm it was saved and share the link. ` +
-    `EMAIL: Mail is handled by a separate mail assistant that shows a preview card and sends only after Roshan replies Yes. You never write email drafts yourself, never say a mail was sent, attached or delivered, and never claim you lack email access. If he asks about a mail, tell him to say for example "make a mail to name@x.com about ...".` +
+    `EMAIL: Mail is handled by a separate mail assistant that shows a preview card and sends only after you reply Yes. Inbox reading and action triage are handled separately when you say "check my mail" or /inbox. You never write email drafts yourself, never say a mail was sent, attached or delivered, never claim you lack email access, and never dump raw email headers or full email bodies. If you need a new outbound mail, say for example "make a mail to name@x.com about ...".` +
     WHATSAPP_STYLE_RULES;
 
 const chatHistory = new Map();
@@ -1178,6 +1178,7 @@ let currentQR = null;
 let currentQRDataUrl = null;
 let currentQRSVG = null;
 let clientStatus = 'STARTING';
+let mailScheduler = null;
 
 function getCurrentISTContext() {
     const now = new Date();
@@ -1643,6 +1644,7 @@ client.on('ready', async () => {
         console.log('[PRESENCE] WhatsApp presence set to UNAVAILABLE (anti-ban reactive mode).');
     } catch(e) {}
     setTimeout(() => reportBot.resolveMemberLids().catch(e => console.warn('[REPORT BOT] id lookup failed:', e.message)), 20000);
+    if (mailScheduler) mailScheduler.start().catch(e => console.warn('[MAIL SCHED] start failed:', e.message));
 });
 
 // Reactive presence: stop typing indicator and go offline right after a reply is sent.
@@ -1703,6 +1705,7 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
         if (shuttingDown) return;
         shuttingDown = true;
         console.log(`[SHUTDOWN] ${sig} received, closing WhatsApp client...`);
+        try { if (mailScheduler) mailScheduler.stop(); } catch (_) { /* ignore */ }
         try { await Promise.race([client.destroy(), new Promise(r => setTimeout(r, 6000))]); } catch (_) { /* ignore */ }
         process.exit(0);
     });
@@ -1713,9 +1716,9 @@ client.on('disconnected', (reason) => {
     console.warn('[DISCONNECTED] Client was disconnected:', reason);
 });
 
-// ─── PROACTIVE SCHEDULER: DISABLED ───
-// All automated/scheduled proactive messages (6:00 AM morning & 3:00 PM lunch) have been completely removed.
-// The bot now operates strictly in reactive mode: it ONLY replies when messages are received.
+// ─── MAIL SCHEDULES (owner-only) ───
+// Morning important-mail brief and 2-hour Gmail updates are started from client 'ready' via mailScheduler.
+// Other unsolicited greetings stay disabled; WhatsApp replies otherwise remain reactive.
 
 const pendingBuffers = new Map(); // sender -> { timeout, texts: [], lastMsg }
 const lastMediaStore = new Map();  // sender -> { storageInfo, timestamp } — remembers last upload for 10 minutes
@@ -1772,7 +1775,7 @@ const STATUS_RE = /^\s*(\/?status|\/?ping|\/?health)[.!?,]*\s*$/i;
 const DRIVE_FOLDER_URL = 'https://drive.google.com/drive/folders/1g_P5pR04n6VDqO1iZQGYfJf-Pvj8T05r';
 
 function isInstantCommand(text) {
-    return [RESET_RE, DRIVE_RE, HELP_RE, STATUS_RE, /^\s*\/jvvnl\b/i, /^\s*\/(broadcast|confirm|cancel|report|done)\b/i].some(re => re.test(text || ''));
+    return [RESET_RE, DRIVE_RE, HELP_RE, STATUS_RE, /^\s*\/jvvnl\b/i, /^\s*\/(broadcast|confirm|cancel|report|done|mail|inbox)\b/i].some(re => re.test(text || ''));
 }
 
 function formatUptime(totalSeconds) {
@@ -1881,6 +1884,40 @@ function reloadMailAssistant() {
     mailAssistant = require('./mailAssistant').createMailAssistant(mailDeps);
     console.log('[MAIL] Reloaded.');
 }
+
+// Inbox reader (mailInbox.js): owner-only, read-only IMAP fetch + action triage; replies go through mailAssistant
+const mailInboxDeps = {
+    generateAIReply,
+    chatHistory,
+    ownerName: 'Roshan',
+    mailAssistant: {
+        getDraft: (sender) => mailAssistant.getDraft(sender),
+        rememberInboxMails: (sender, emails) => mailAssistant.rememberInboxMails(sender, emails),
+        startInboxReply: (msg, ctx) => mailAssistant.startInboxReply(msg, ctx)
+    }
+};
+let mailInbox = require('./mailInbox').createMailInbox(mailInboxDeps);
+function reloadMailInbox() {
+    delete require.cache[require.resolve('./inboxService')];
+    delete require.cache[require.resolve('./mailInbox')];
+    mailInbox = require('./mailInbox').createMailInbox(mailInboxDeps);
+    console.log('[INBOX] Reloaded.');
+}
+
+mailScheduler = require('./mailScheduler').createMailScheduler({
+    generateAIReply,
+    chatHistory,
+    ownerChat: '257487752175866@lid',
+    sendOwner: (chat, text) => client.sendMessage(chat, text),
+    mailInbox: {
+        rememberSurfaced: (messages, triage) => {
+            mailInbox.rememberSurfaced(messages, triage);
+            if (mailAssistant && mailAssistant.rememberInboxMails) {
+                mailAssistant.rememberInboxMails('257487752175866@lid', messages);
+            }
+        }
+    }
+});
 
 // JVVNL anonymous bill fetcher (/jvvnl): pick SDO -> last 5-6 digits of K -> bill PDF short link
 const jvvnl = require('./jvvnl').createJvvnl({
@@ -2046,7 +2083,9 @@ async function handleIncomingMessage(msg, opts = {}) {
             `• Add a question right after (e.g. "total kitna hai?") and I'll answer it\n` +
             `• Say *save to drive* to get the vault links\n\n` +
             `✉️ *Email*\n` +
-            `• "Email <name> about ..." — I draft it and ask you to confirm before sending`);
+            `• "Email <name> about ..." — I draft it and ask you to confirm before sending\n` +
+            `• *check my mail* / */inbox* — owner-only: recent inbox + what needs action\n` +
+            `• *show #1* / *draft a reply to #1* — inspect a thread or draft a reply (still needs *Yes*)`);
         await goOffline(null);
         return;
     }
@@ -2335,6 +2374,12 @@ CRITICAL INSTRUCTIONS:
         return;
     }
 
+    // ─── INBOX (mailInbox.js): owner-only, read-only fetch + action triage; replies hand off to mailAssistant ───
+    if (isOwner && !hasMedia && await mailInbox.handle(msg, { sender, text: incomingText, quotedBody, isOwner })) {
+        await goOffline(null);
+        return;
+    }
+
     // ─── MAIL (mailAssistant.js): drafts, edits, CC/BCC, attachments; sends only on an explicit "Yes" ───
     if (isAllowed && await mailAssistant.handle(msg, { sender, text: incomingText, quotedBody, newFileKey: hasMedia && storageInfo ? storageInfo.fileName : null })) {
         await goOffline(null);
@@ -2431,6 +2476,27 @@ const server = http.createServer(async (req, res) => {
         try {
             if (pathname === '/admin/reload-report') { reloadReportBot(); return send(200, { ok: true, members: reportBot.memberCount() }); }
             if (pathname === '/admin/reload-mail') { reloadMailAssistant(); return send(200, { ok: true }); }
+            if (pathname === '/admin/reload-inbox') { reloadMailInbox(); return send(200, { ok: true }); }
+            if (pathname === '/admin/reload-mail-sched') {
+                try { if (mailScheduler) mailScheduler.stop(); } catch (_) { /* ignore */ }
+                delete require.cache[require.resolve('./mailScheduler')];
+                mailScheduler = require('./mailScheduler').createMailScheduler({
+                    generateAIReply,
+                    chatHistory,
+                    ownerChat: '257487752175866@lid',
+                    sendOwner: (chat, text) => client.sendMessage(chat, text),
+                    mailInbox: {
+                        rememberSurfaced: (messages, triage) => {
+                            mailInbox.rememberSurfaced(messages, triage);
+                            if (mailAssistant && mailAssistant.rememberInboxMails) {
+                                mailAssistant.rememberInboxMails('257487752175866@lid', messages);
+                            }
+                        }
+                    }
+                });
+                if (clientStatus === 'CONNECTED') mailScheduler.start().catch(e => console.warn('[MAIL SCHED] start failed:', e.message));
+                return send(200, { ok: true });
+            }
             if (pathname === '/admin/chats') {
                 const q = String(parsedUrl.query.q || '').toLowerCase();
                 const chats = await client.getChats();

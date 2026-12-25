@@ -33,8 +33,9 @@ function createMailAssistant(deps) {
     const { generateAIReply, chatHistory, sendEmail, fetchFile } = deps;
     const ownerName = deps.ownerName || 'Roshan';
 
-    let state = { drafts: {}, files: {}, lastSent: {} };
+    let state = { drafts: {}, files: {}, lastSent: {}, inboxContext: {} };
     try { state = { ...state, ...JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) }; } catch (_) { /* first run */ }
+    if (!state.inboxContext) state.inboxContext = {};
     function save() {
         try {
             fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
@@ -159,9 +160,52 @@ Rules:
     function allowedAddresses(sender, text, quotedBody, draft) {
         const hist = (chatHistory.get(sender) || []).slice(-20).map(h => h && h.content).join(' ');
         const last = state.lastSent[sender];
+        const inbox = state.inboxContext[sender];
         return new Set(addrs([text, quotedBody, hist,
             draft ? [...draft.to, ...draft.cc, ...draft.bcc].join(' ') : '',
-            last ? [...(last.to || []), ...(last.cc || []), ...(last.bcc || [])].join(' ') : ''].join(' ')));
+            last ? [...(last.to || []), ...(last.cc || []), ...(last.bcc || [])].join(' ') : '',
+            inbox ? (inbox.addresses || []).join(' ') : ''].join(' ')));
+    }
+
+    function rememberInboxMails(sender, emails) {
+        const list = (Array.isArray(emails) ? emails : [emails]).filter(Boolean);
+        const addresses = [];
+        for (const e of list) {
+            for (const a of [...(e.replyTo || []), e.fromEmail, ...(e.to || []), ...(e.cc || [])]) {
+                if (a) addresses.push(String(a).toLowerCase());
+            }
+        }
+        state.inboxContext[sender] = { addresses: [...new Set(addresses)], ts: Date.now() };
+        save();
+    }
+
+    const replySubject = (s) => {
+        const t = String(s || '').replace(/\*/g, '').trim() || 'Message';
+        return /^re\s*:/i.test(t) ? t : `Re: ${t}`;
+    };
+
+    function inboxReplyTargets(email) {
+        const self = String(deps.fromAddress || '').toLowerCase();
+        const replyTo = [...(email.replyTo || []), email.fromEmail].map(a => String(a || '').toLowerCase()).filter(a => a && a !== self);
+        const to = [...new Set(replyTo)].slice(0, 3);
+        const cc = [...new Set([...(email.to || []), ...(email.cc || [])].map(a => String(a || '').toLowerCase()))]
+            .filter(a => a && a !== self && !to.includes(a));
+        return { to, cc };
+    }
+
+    function quotedInboxMail(email) {
+        const when = email.date ? new Date(email.date).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric' }) : '';
+        return [
+            'Incoming email to reply to:',
+            `From: ${email.fromName || ''} <${email.fromEmail || ''}>`,
+            email.replyTo && email.replyTo.length ? `Reply-To: ${email.replyTo.join(', ')}` : '',
+            `To: ${(email.to || []).join(', ')}`,
+            email.cc && email.cc.length ? `CC: ${email.cc.join(', ')}` : '',
+            `Date: ${when}`,
+            `Subject: ${email.subject || ''}`,
+            '',
+            String(email.text || email.snippet || '').slice(0, 1500)
+        ].filter(Boolean).join('\n');
     }
 
     async function send(msg, sender, d) {
@@ -219,7 +263,7 @@ Rules:
         const draft = getDraft(sender);
         const mailish = MAIL_WORD.test(text) || HAS_EMAIL.test(text) ||
             (quotedBody && MAIL_WORD.test(quotedBody) && /\b(add|change|attach|send|follow|remind|include|remove)\b/i.test(text));
-        if (!draft && !mailish) return false;
+        if (!draft && !mailish && !ctx.fromInbox) return false;
 
         if (draft && CANCEL_RE.test(text)) { dropDraft(sender); await msg.reply('❌ Draft discarded. Nothing was sent.'); return true; }
         if (draft && CONFIRM_RE.test(text)) {
@@ -256,12 +300,18 @@ Rules:
         const bcc = clean(p.bcc).filter(a => !to.includes(a) && !cc.includes(a));
         const nums = (Array.isArray(p.attachments) ? p.attachments : []).map(Number).filter(n => n >= 1 && n <= files.length);
         const attachments = [...new Set(nums)].map(n => ({ n, key: files[n - 1].key, url: files[n - 1].url, name: files[n - 1].name, mime: files[n - 1].mime, ts: files[n - 1].ts }));
-        const subject = String(p.subject || (draft && draft.subject) || 'Message from ' + ownerName).replace(/\*/g, '').trim();
+        let subject = String(p.subject || (draft && draft.subject) || 'Message from ' + ownerName).replace(/\*/g, '').trim();
         const body = String(p.body || (draft && draft.body) || '').replace(/\*([^*\n]+)\*/g, '$1').trim();
         if (!body) {
             if (!draft) return false;
             await msg.reply('⚠️ I could not update the mail just now. Please say the change again. The draft is unchanged.');
             return true;
+        }
+        if (ctx.fromInbox && ctx.inboxEmail) {
+            const targets = inboxReplyTargets(ctx.inboxEmail);
+            if (!to.length) to.push(...targets.to);
+            for (const a of targets.cc) if (!to.includes(a) && !cc.includes(a) && !bcc.includes(a)) cc.push(a);
+            if (!/^re\s*:/i.test(subject)) subject = replySubject(ctx.inboxEmail.subject || subject);
         }
         const next = { to, cc, bcc, subject, body, attachments, createdAt: draft && p.intent === 'edit' ? draft.createdAt : Date.now() };
         putDraft(sender, next);
@@ -283,7 +333,37 @@ Rules:
         return '⚠️ I have *not* sent any email. Tell me what to write, e.g. "make a mail to name@x.com about ...", and I will show a preview before sending.';
     }
 
-    return { handle, guardChatReply, rememberFile, setFileText, seedFromShortLinks, getDraft, dropDraft, recentFiles };
+    // Hand an inbox thread to the existing draft-preview-and-confirm flow. Nothing is sent until Yes.
+    async function startInboxReply(msg, ctx) {
+        const email = ctx.inboxEmail;
+        if (!email) return false;
+        rememberInboxMails(ctx.sender, email);
+        const quoted = quotedInboxMail(email);
+        const instruction = `Draft a reply to this incoming email. ${String(ctx.text || '').trim()}`.trim();
+        const handled = await handle(msg, {
+            sender: ctx.sender,
+            text: instruction,
+            quotedBody: quoted,
+            fromInbox: true,
+            inboxEmail: email
+        });
+        if (handled) return true;
+        const targets = inboxReplyTargets(email);
+        const fallback = {
+            to: targets.to,
+            cc: targets.cc,
+            bcc: [],
+            subject: replySubject(email.subject),
+            body: `Dear ${email.fromName || 'Sir/Madam'},\n\nThank you for your email. I have noted the details and will follow up shortly.\n\nBest regards,\n${ownerName}`,
+            attachments: [],
+            createdAt: Date.now()
+        };
+        putDraft(ctx.sender, fallback);
+        await msg.reply(card(fallback, 'Draft reply ready from the inbox thread.'));
+        return true;
+    }
+
+    return { handle, guardChatReply, rememberFile, setFileText, seedFromShortLinks, getDraft, dropDraft, recentFiles, rememberInboxMails, startInboxReply };
 }
 
 module.exports = { createMailAssistant };
