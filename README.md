@@ -26,6 +26,7 @@ The agent operates with **zero phone dependency** (runs 24/7 without the physica
 * **Broadcast** (`broadcast.js` + `sender/`): the owner types `/broadcast`, sends the message (text and/or video), reviews the preview, and confirms with `/confirm`. It goes to every Mizoram Bonanza member, one at a time, through the Baileys sender, and a completion report comes back to the owner.
 * **Reliability**: graceful shutdown (closes the WhatsApp client cleanly), leftover Chrome cleanup, token usage logging (`[DeepSeek tokens]`).
 * **Security**: no API keys in the code (everything comes from `.env`), runtime data and sessions are git-ignored.
+* **Gmail inbox reading & action triage** (`inboxService.js`, `mailInbox.js`, dependency `imapflow`): the owner can say *check my mail*, *fetch my emails*, *what mails need action*, or `/inbox`. Hermes reads the latest Primary/INBOX messages over IMAP with the existing `GMAIL_USER` + `GMAIL_APP_PASSWORD` (read-only: `EXAMINE` + `BODY.PEEK[]`, so mail is not marked read, archived, or deleted), skips noisy promotions/social where practical, and replies with a short action list (person, DS ID / order number, date, next step). *show #1* inspects a thread; *draft a reply to #1* opens the existing `mailAssistant.js` preview card and still sends only after *Yes*. Enable IMAP in Gmail settings. Optional `.env`: `GMAIL_INBOX_LIMIT` (default 25), `GMAIL_INBOX_QUERY`.
 
 
 | Version / Commit | Focus Area | Architectural Impact & Summary |
@@ -42,6 +43,7 @@ The agent operates with **zero phone dependency** (runs 24/7 without the physica
 | **`v1.2.0`** | **Vision Engine (GCP Vision API)** | Added Google Cloud Vision API integration (OCR, label detection, object localization, web entities) with automatic fallback to Gemini Multimodal. Empowers the text-based DeepSeek brain with native vision understanding on incoming WhatsApp media. |
 | **`v1.3.0`** | **Tri-Cloud Engine (Vision + Speech + Cloud Vault)** | Unblocked & configured Google Cloud Vision API, integrated Google Cloud Speech-to-Text API for WhatsApp voice notes (Hindi/Hinglish/English support), and connected Google Cloud Storage Vault (`hermes-whatsapp-vault-390608`) for automatic media persistence. |
 | **`v1.4.0`** | **Autonomous WhatsApp Email Dispatch & AI Polishing** | Integrated 24/7 autonomous email sending from WhatsApp via Gmail SMTP (`sgarmy200@gmail.com`), intelligent AI message polishing (translates rough Hindi/Hinglish/English notes into professional executive emails), multi-turn draft state (asks for recipient email if missing and remembers draft across messages), and Cloud Vault attachment linking. |
+| **inbox triage** | **Gmail inbox reading & action triage** | Owner-only WhatsApp commands fetch recent Primary inbox mail over IMAP (`imapflow`) with the existing App Password, summarise what needs action, and hand replies to the draft-preview-and-confirm mail assistant. Fetching is read-only and never marks mail as read. |
 
 ---
 
@@ -438,6 +440,10 @@ HERMES_MODEL=nousresearch/hermes-3-llama-3.1-8b
 # Owner Identity
 OWNER_NAME=Roshan
 BOT_NAME=Hermes AI
+
+# Gmail (SMTP send + read-only IMAP inbox). App Password only; enable IMAP in Gmail.
+GMAIL_USER=your_gmail_address_here
+GMAIL_APP_PASSWORD=your_gmail_app_password_here
 ```
 
 ---
