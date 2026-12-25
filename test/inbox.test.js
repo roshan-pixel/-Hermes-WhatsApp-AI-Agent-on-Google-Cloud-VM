@@ -7,7 +7,7 @@ const os = require('os');
 const path = require('path');
 
 const inbox = require('../inboxService');
-const { createMailInbox, formatTriage, formatInspect, heuristicTriage } = require('../mailInbox');
+const { createMailInbox, formatTriage, formatInspect, heuristicTriage, extractIds } = require('../mailInbox');
 
 function freshMail() {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mail-inbox-'));
@@ -202,6 +202,13 @@ test('heuristic triage flags KYC and dispatch mail', () => {
     assert.equal(t.none, false);
     assert.ok(t.items.some(i => /Ranu Saini/.test(i.who) && /8DCB54A2/.test(i.ids + i.summary)));
     assert.ok(t.items.some(i => /Dispatch/.test(i.who)));
+});
+
+test('ID extraction keeps DS/order IDs and ignores ordinary English words', () => {
+    const ids = extractIds('APPROVAL REQUEST AADHAAR GREETINGS for DS ID 8DCB54A2 and order BW-1001');
+    assert.ok(ids.includes('8DCB54A2'));
+    assert.ok(ids.includes('BW-1001'));
+    assert.equal(ids.some(id => /^(APPROVAL|REQUEST|AADHAAR|GREETINGS)$/.test(id)), false);
 });
 
 function setupInbox({ isOwner = true, fetchFails = false, planReplies } = {}) {

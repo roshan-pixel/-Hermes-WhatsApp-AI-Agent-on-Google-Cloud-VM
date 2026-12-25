@@ -17,7 +17,9 @@ const SHOW_RE = /^(?:show|open|read|inspect|details?(?:\s+of)?|what(?:'s| is)\s+
 const REPLY_NUM_RE = /\b(?:draft\s+(?:a\s+)?)?(?:reply|respond)(?:\s+to)?\s+(?:e-?mail|mail|thread|item)?\s*#?\s*(\d+)\b/i;
 const REPLY_ANY_RE = /\b(?:draft\s+(?:a\s+)?reply|reply\s+to|respond\s+to)\b/i;
 const ACTION_HINT = /\b(kyc|reject(?:ed|ion)?|dispatch|pending|urgent|asap|correction|deactivat|invoice|bill|order|please\s+(?:reply|confirm|approve|update)|waiting|action\s+required|id\s*card)\b/i;
-const ID_RE = /\b(?:DS\s*(?:ID)?[:\s-]*)?([A-Z0-9]{6,12})\b|\b(?:bill|order|invoice)\s*(?:no\.?|#|:)?\s*([A-Z0-9\-\/]{4,})\b/gi;
+const DS_ID_RE = /\bDS\s*(?:ID)?[:\s-]*([A-Z0-9]{6,12})\b/i;
+const LABELED_ID_RE = /\b(?:bill|order|invoice)\s*(?:no\.?|#|:)?\s*([A-Z0-9\-\/]{4,})\b/gi;
+const BARE_ID_RE = /\b(?=[A-Z0-9]*\d)[A-Z0-9]{6,12}\b/gi;
 
 const when = (iso) => {
     if (!iso) return '';
@@ -36,15 +38,17 @@ function parseJson(raw) {
 function extractIds(text) {
     const ids = [];
     const s = String(text || '');
+    const ds = s.match(DS_ID_RE);
+    if (ds) ids.push(ds[1].toUpperCase());
     let m;
-    const re = new RegExp(ID_RE.source, 'gi');
-    while ((m = re.exec(s))) {
-        const v = (m[1] || m[2] || '').toUpperCase();
-        if (v && !/^(PLEASE|THANKS|REGARDS|SUBJECT|INBOX)$/.test(v)) ids.push(v);
+    const labeled = new RegExp(LABELED_ID_RE.source, 'gi');
+    while ((m = labeled.exec(s))) {
+        const v = String(m[1] || '').toUpperCase();
+        if (v) ids.push(v);
     }
-    const ds = s.match(/\bDS\s*(?:ID)?[:\s-]*([A-Z0-9]{6,12})\b/i);
-    if (ds) ids.unshift(ds[1].toUpperCase());
-    return [...new Set(ids)].slice(0, 4);
+    const bare = new RegExp(BARE_ID_RE.source, 'gi');
+    while ((m = bare.exec(s))) ids.push(String(m[0] || '').toUpperCase());
+    return [...new Set(ids.filter(Boolean))].slice(0, 4);
 }
 
 function heuristicTriage(messages) {
@@ -310,5 +314,6 @@ module.exports = {
     formatTriage,
     formatInspect,
     heuristicTriage,
+    extractIds,
     FETCH_RE
 };

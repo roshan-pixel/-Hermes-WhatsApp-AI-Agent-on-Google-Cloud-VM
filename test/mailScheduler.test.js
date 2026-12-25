@@ -12,8 +12,10 @@ const {
     envFlag,
     parseHm,
     msUntilNextMorning,
+    inMorningCatchupWindow,
     intervalMs,
-    formatUpdate
+    formatUpdate,
+    ERROR_BACKOFF_MS
 } = require('../mailScheduler');
 
 function tmpDir() {
@@ -204,9 +206,10 @@ test('2-hour updates dedupe by UID and stay quiet when nothing new arrived', asy
 test('fetchSinceUid and getLatestUid stay read-only', async () => {
     const recorded = { lock: null, storeCalled: false, search: [] };
     const fake = {
-        mailbox: { uidNext: 15 },
+        mailbox: { uidNext: 15, uidValidity: 99n },
         connect: async () => {},
         logout: async () => {},
+        on() { return this; },
         getMailboxLock: async (box, opts) => {
             recorded.lock = { box, opts };
             return { release() {} };
@@ -237,6 +240,192 @@ test('fetchSinceUid and getLatestUid stay read-only', async () => {
     assert.deepEqual(got.newUids, [13, 14]);
     assert.equal(got.latestUid, 14);
     assert.equal(got.messages.length, 2);
+    assert.equal(got.uidValidity, '99');
+});
+
+test('late-day boot waits for the next morning window instead of firing immediately', () => {
+    const afternoon = new Date('2026-12-25T10:30:00.000Z'); // 16:00 IST
+    assert.equal(inMorningCatchupWindow(afternoon, '08:00'), false);
+    const wait = msUntilNextMorning(afternoon, '08:00');
+    assert.ok(wait > 10 * 60 * 60 * 1000);
+    const morning = new Date('2026-12-25T03:00:00.000Z'); // 08:30 IST
+    assert.equal(inMorningCatchupWindow(morning, '08:00'), true);
+    assert.equal(ERROR_BACKOFF_MS, 15 * 60 * 1000);
+});
+
+test('failed WhatsApp delivery does not persist lastMorningDate or lastUid', async () => {
+    const dir = tmpDir();
+    const cursorFile = path.join(dir, 'inbox-cursor.json');
+    const kyc = mail({ uid: 21 });
+    const morning = createMailScheduler({
+        cursorFile,
+        fetchRecent: async () => [kyc],
+        generateAIReply: async () => JSON.stringify({
+            items: [{ n: 1, priority: 'urgent', who: 'Ranu Saini', ids: '8DCB54A2', summary: 'KYC rejected', action: 'Resubmit', next: 'Reply' }]
+        }),
+        sendOwner: async () => { throw new Error('WhatsApp down'); },
+        log: { log() {}, warn() {} }
+    });
+    await assert.rejects(() => morning.runMorningBrief({ force: true }), /WhatsApp down/);
+    assert.equal(morning.getCursor().lastMorningDate || '', '');
+
+    const updates = createMailScheduler({
+        cursorFile: path.join(dir, 'upd-cursor.json'),
+        getLatestUid: async () => 10,
+        fetchSinceUid: async () => ({ messages: [mail({ uid: 11 })], latestUid: 11, newUids: [11] }),
+        sendOwner: async () => { throw new Error('WhatsApp down'); },
+        log: { log() {}, warn() {} }
+    });
+    await updates.seedIfNeeded();
+    await assert.rejects(() => updates.runUpdateCheck({ force: true }), /WhatsApp down/);
+    assert.equal(updates.getCursor().lastUid, 10);
+});
+
+test('quiet runs still persist cursor after confirming there is nothing to send', async () => {
+    const dir = tmpDir();
+    const sched = createMailScheduler({
+        cursorFile: path.join(dir, 'inbox-cursor.json'),
+        getLatestUid: async () => 5,
+        fetchRecent: async () => [],
+        fetchSinceUid: async () => ({ messages: [], latestUid: 5, newUids: [] }),
+        sendOwner: async () => { throw new Error('should stay quiet'); },
+        log: { log() {}, warn() {} }
+    });
+    const morning = await sched.runMorningBrief({ force: true });
+    assert.equal(morning.reason, 'quiet');
+    assert.ok(sched.getCursor().lastMorningDate);
+    await sched.seedIfNeeded();
+    const update = await sched.runUpdateCheck({ force: true });
+    assert.equal(update.reason, 'quiet');
+    assert.equal(sched.getCursor().lastUid, 5);
+});
+
+test('empty UID search is treated as no new mail and does not scan the whole mailbox', async () => {
+    const recorded = { searches: [] };
+    const fake = {
+        mailbox: { uidNext: 20, uidValidity: 7 },
+        connect: async () => {},
+        logout: async () => {},
+        on() { return this; },
+        getMailboxLock: async () => ({ release() {} }),
+        search: async (q) => {
+            recorded.searches.push(q);
+            if (q.uid) return [];
+            recorded.fullScan = true;
+            return [1, 2, 3, 19];
+        },
+        fetch: async function* () {},
+        messageFlagsAdd: async () => {}
+    };
+    const got = await inbox.fetchSinceUid(19, { user: 'sgarmy200@gmail.com', pass: 'x', createClient: () => fake });
+    assert.equal(got.messages.length, 0);
+    assert.equal(got.latestUid, 19);
+    assert.equal(recorded.fullScan, undefined);
+    assert.equal(recorded.searches.some(q => q.all), false);
+});
+
+test('UID search errors fall back to a capped mailbox scan', async () => {
+    const fake = {
+        mailbox: { uidValidity: 3 },
+        connect: async () => {},
+        logout: async () => {},
+        on() { return this; },
+        getMailboxLock: async () => ({ release() {} }),
+        search: async (q) => {
+            if (q.uid) throw new Error('SEARCH failed');
+            return Array.from({ length: 40 }, (_, i) => i + 1);
+        },
+        fetch: async function* (uids) {
+            for (const uid of uids) {
+                yield {
+                    uid,
+                    envelope: { from: [{ name: 'Ranu Saini', address: 'ranu.saini@example.com' }], subject: 'KYC', date: new Date() },
+                    source: Buffer.from('From: Ranu Saini <ranu.saini@example.com>\r\nSubject: KYC\r\n\r\nPlease check.\r\n'),
+                    labels: new Set(['CATEGORY_PERSONAL']),
+                    flags: new Set()
+                };
+            }
+        }
+    };
+    const got = await inbox.fetchSinceUid(0, { user: 'sgarmy200@gmail.com', pass: 'x', createClient: () => fake, maxUids: 30 });
+    assert.equal(got.newUids.length, 30);
+    assert.equal(got.latestUid, 30);
+});
+
+test('IMAP client error events are swallowed instead of crashing the process', async () => {
+    const { EventEmitter } = require('events');
+    const fake = new EventEmitter();
+    fake.mailbox = { uidNext: 2, uidValidity: 1 };
+    fake.connect = async () => {};
+    fake.logout = async () => {};
+    fake.getMailboxLock = async () => ({ release() {} });
+    fake.search = async () => [];
+    inbox.attachImapErrorHandler(fake);
+    assert.doesNotThrow(() => fake.emit('error', new Error('socket hang up')));
+    const latest = await inbox.getLatestUid({ user: 'sgarmy200@gmail.com', pass: 'x', createClient: () => fake });
+    assert.equal(latest, 1);
+});
+
+test('UIDVALIDITY change re-seeds the cursor and stays quiet', async () => {
+    const dir = tmpDir();
+    const cursorFile = path.join(dir, 'inbox-cursor.json');
+    fs.writeFileSync(cursorFile, JSON.stringify({ lastUid: 10, seeded: true, lastMorningDate: '', uidValidity: '1' }));
+    const sent = [];
+    const sched = createMailScheduler({
+        cursorFile,
+        getMailboxState: async () => ({ latestUid: 50, uidValidity: '2' }),
+        fetchSinceUid: async () => ({ messages: [mail({ uid: 11 })], latestUid: 11, newUids: [11], uidValidity: '2' }),
+        sendOwner: async (_c, text) => { sent.push(text); },
+        log: { log() {}, warn() {} }
+    });
+    const result = await sched.runUpdateCheck({ force: true });
+    assert.equal(result.sent, false);
+    assert.equal(result.reason, 'uidvalidity');
+    assert.equal(sched.getCursor().lastUid, 50);
+    assert.equal(sched.getCursor().uidValidity, '2');
+    assert.equal(sent.length, 0);
+});
+
+test('morning brief clears inbox:morning chat history', async () => {
+    const dir = tmpDir();
+    const chatHistory = new Map([['inbox:morning', [{ role: 'user', content: 'old' }]]]);
+    const sched = createMailScheduler({
+        cursorFile: path.join(dir, 'inbox-cursor.json'),
+        chatHistory,
+        fetchRecent: async () => [mail({ uid: 21 })],
+        generateAIReply: async (key) => {
+            chatHistory.set(key, [{ role: 'assistant', content: 'tmp' }]);
+            return JSON.stringify({ items: [{ n: 1, priority: 'action', who: 'Ranu Saini', ids: '8DCB54A2', summary: 'KYC', action: 'Reply', next: 'Show #1' }] });
+        },
+        sendOwner: async () => {},
+        log: { log() {}, warn() {} }
+    });
+    await sched.runMorningBrief({ force: true });
+    assert.equal(chatHistory.has('inbox:morning'), false);
+});
+
+test('stop during an in-flight morning tick does not leave timers running', async () => {
+    const dir = tmpDir();
+    let release;
+    const blocked = new Promise(resolve => { release = resolve; });
+    const sched = createMailScheduler({
+        cursorFile: path.join(dir, 'inbox-cursor.json'),
+        morningEnabled: true,
+        updatesEnabled: false,
+        now: () => new Date('2026-12-25T03:00:00.000Z'), // 08:30 IST catch-up window
+        getLatestUid: async () => 1,
+        fetchRecent: async () => { await blocked; return []; },
+        sendOwner: async () => {},
+        log: { log() {}, warn() {} }
+    });
+    await sched.start();
+    await new Promise(r => setTimeout(r, 20));
+    const running = sched.runMorningBrief({ force: true });
+    sched.stop();
+    release();
+    await running;
+    assert.equal(sched.isStarted(), false);
+    assert.equal(sched.timerCount(), 0);
 });
 
 test('scheduler start seeds cursor, arms timers, and stop clears them', async () => {

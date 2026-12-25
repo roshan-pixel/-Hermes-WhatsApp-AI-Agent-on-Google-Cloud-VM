@@ -1906,6 +1906,7 @@ function reloadMailInbox() {
 
 mailScheduler = require('./mailScheduler').createMailScheduler({
     generateAIReply,
+    chatHistory,
     ownerChat: '257487752175866@lid',
     sendOwner: (chat, text) => client.sendMessage(chat, text),
     mailInbox: {
@@ -2481,6 +2482,7 @@ const server = http.createServer(async (req, res) => {
                 delete require.cache[require.resolve('./mailScheduler')];
                 mailScheduler = require('./mailScheduler').createMailScheduler({
                     generateAIReply,
+                    chatHistory,
                     ownerChat: '257487752175866@lid',
                     sendOwner: (chat, text) => client.sendMessage(chat, text),
                     mailInbox: {

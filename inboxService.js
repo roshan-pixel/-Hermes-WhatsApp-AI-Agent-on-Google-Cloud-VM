@@ -11,6 +11,7 @@ const DEFAULT_LIMIT = Math.min(30, Math.max(1, Number(process.env.GMAIL_INBOX_LI
 const DEFAULT_QUERY = process.env.GMAIL_INBOX_QUERY || 'in:inbox category:primary';
 const SOURCE_MAX_BYTES = 80 * 1024;
 const BODY_KEEP = 1800;
+const MAX_NEW_UIDS_PER_TICK = 30;
 
 const MAILBOX_LOCK = { readOnly: true };
 const FETCH_QUERY = {
@@ -231,23 +232,35 @@ function normalizeFetched(imapMsg, selfEmail) {
     };
 }
 
+function attachImapErrorHandler(client) {
+    if (!client || typeof client.on !== 'function' || client._hermesImapErrorHooked) return client;
+    client._hermesImapErrorHooked = true;
+    client.on('error', (err) => console.warn('[INBOX] IMAP error:', err && err.message ? err.message : err));
+    return client;
+}
+
+function mailboxUidValidity(client) {
+    const v = client && client.mailbox && client.mailbox.uidValidity;
+    return v == null ? null : String(v);
+}
+
 function createImapClient({ user, pass } = creds()) {
     if (!pass) throw new Error('GMAIL_APP_PASSWORD is not set in .env');
-    return new ImapFlow({
+    return attachImapErrorHandler(new ImapFlow({
         host: IMAP_HOST,
         port: IMAP_PORT,
         secure: true,
         auth: { user, pass },
         logger: false,
         emitLogs: false
-    });
+    }));
 }
 
 async function withReadOnlyInbox(opts, fn) {
     const { user, pass } = { ...creds(), ...opts };
     if (!pass) throw new Error('GMAIL_APP_PASSWORD is not set in .env');
     const createClient = opts.createClient || createImapClient;
-    const client = createClient({ user, pass });
+    const client = attachImapErrorHandler(createClient({ user, pass }));
     await client.connect();
     const lock = await client.getMailboxLock('INBOX', MAILBOX_LOCK);
     try {
@@ -265,11 +278,20 @@ async function listInboxUids(client) {
 }
 
 async function getLatestUid(opts = {}) {
+    const state = await getMailboxState(opts);
+    return state.latestUid;
+}
+
+async function getMailboxState(opts = {}) {
     return withReadOnlyInbox(opts, async (client) => {
         const next = client.mailbox && Number(client.mailbox.uidNext);
-        if (next > 1) return next - 1;
-        const uids = await listInboxUids(client);
-        return uids.length ? uids[uids.length - 1] : 0;
+        let latestUid = 0;
+        if (next > 1) latestUid = next - 1;
+        else {
+            const uids = await listInboxUids(client);
+            latestUid = uids.length ? uids[uids.length - 1] : 0;
+        }
+        return { latestUid, uidValidity: mailboxUidValidity(client) };
     });
 }
 
@@ -288,22 +310,27 @@ async function fetchUidList(client, user, uids) {
  */
 async function fetchSinceUid(sinceUid, opts = {}) {
     const since = Math.max(0, Number(sinceUid) || 0);
+    const cap = Math.max(1, Number(opts.maxUids || MAX_NEW_UIDS_PER_TICK));
     return withReadOnlyInbox(opts, async (client, user) => {
         let uids = [];
+        let searchFailed = false;
         try {
             uids = await client.search({ uid: `${since + 1}:*` }, { uid: true }) || [];
-        } catch (_) {
-            uids = [];
+        } catch (e) {
+            searchFailed = true;
+            console.warn('[INBOX] UID range search failed:', e && e.message);
         }
-        if (!uids.length) {
+        // Empty result means zero new mail. Fall back to a full UID scan only if SEARCH threw.
+        if (searchFailed) {
             const all = await listInboxUids(client);
             uids = all.filter(u => u > since);
         }
         uids = [...uids].map(Number).filter(u => u > since).sort((a, b) => a - b);
-        const latestUid = uids.length ? uids[uids.length - 1] : since;
-        const fetched = await fetchUidList(client, user, uids);
+        const capped = uids.slice(0, cap);
+        const latestUid = capped.length ? capped[capped.length - 1] : since;
+        const fetched = await fetchUidList(client, user, capped);
         fetched.sort((a, b) => String(b.date).localeCompare(String(a.date)) || (b.uid - a.uid));
-        return { messages: fetched, latestUid, newUids: uids };
+        return { messages: fetched, latestUid, newUids: capped, uidValidity: mailboxUidValidity(client) };
     });
 }
 
@@ -327,15 +354,9 @@ async function searchUids(client, query, limit) {
  * @returns {Promise<Array>}
  */
 async function fetchRecentInbox(opts = {}) {
-    const { user, pass } = { ...creds(), ...opts };
-    if (!pass) throw new Error('GMAIL_APP_PASSWORD is not set in .env');
     const limit = Math.min(30, Math.max(1, Number(opts.limit || DEFAULT_LIMIT)));
     const query = opts.query || DEFAULT_QUERY;
-    const createClient = opts.createClient || createImapClient;
-    const client = createClient({ user, pass });
-    await client.connect();
-    const lock = await client.getMailboxLock('INBOX', MAILBOX_LOCK);
-    try {
+    return withReadOnlyInbox(opts, async (client, user) => {
         const uids = await searchUids(client, query, limit);
         if (!uids.length) return [];
         const out = [];
@@ -345,10 +366,7 @@ async function fetchRecentInbox(opts = {}) {
         const kept = out.filter(m => !isNoisy(m));
         kept.sort((a, b) => String(b.date).localeCompare(String(a.date)) || (b.uid - a.uid));
         return kept.slice(0, limit);
-    } finally {
-        try { lock.release(); } catch (_) { /* ignore */ }
-        try { await client.logout(); } catch (_) { try { client.close(); } catch (__) { /* ignore */ } }
-    }
+    });
 }
 
 function compactForPrompt(messages) {
@@ -362,6 +380,9 @@ module.exports = {
     fetchRecentInbox,
     fetchSinceUid,
     getLatestUid,
+    getMailboxState,
+    attachImapErrorHandler,
+    MAX_NEW_UIDS_PER_TICK,
     parseRawMessage,
     normalizeFetched,
     isNoisy,

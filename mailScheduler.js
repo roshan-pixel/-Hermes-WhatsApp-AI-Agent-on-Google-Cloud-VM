@@ -9,6 +9,9 @@ const { formatTriage, heuristicTriage } = require('./mailInbox');
 const CURSOR_FILE_DEFAULT = path.join(__dirname, 'data', 'inbox-cursor.json');
 const OWNER_CHAT_DEFAULT = '257487752175866@lid';
 const TZ = 'Asia/Kolkata';
+const MORNING_CATCHUP_MINS = 120;
+const ERROR_BACKOFF_MS = 15 * 60 * 1000;
+const MORNING_HISTORY_KEY = 'inbox:morning';
 
 function envFlag(name, defaultOn = true) {
     const raw = process.env[name];
@@ -46,6 +49,14 @@ function msUntilNextMorning(now, timeText) {
     let deltaMins = target - nowMins;
     if (deltaMins <= 0) deltaMins += 24 * 60;
     return Math.max(1000, deltaMins * 60 * 1000 - p.second * 1000);
+}
+
+function inMorningCatchupWindow(now, timeText, windowMins = MORNING_CATCHUP_MINS) {
+    const t = parseHm(timeText);
+    const p = istParts(now);
+    const nowMins = p.hour * 60 + p.minute;
+    const start = t.hour * 60 + t.minute;
+    return nowMins >= start && nowMins < start + windowMins;
 }
 
 function intervalMs(hours) {
@@ -90,10 +101,15 @@ function createMailScheduler(deps = {}) {
     const mailInbox = deps.mailInbox;
     const fetchRecent = deps.fetchRecent || ((opts) => inboxService.fetchRecentInbox(opts));
     const fetchSince = deps.fetchSinceUid || ((uid, opts) => inboxService.fetchSinceUid(uid, opts));
-    const latestUid = deps.getLatestUid || ((opts) => inboxService.getLatestUid(opts));
+    const mailboxState = deps.getMailboxState || (async (opts) => {
+        if (deps.getLatestUid) return { latestUid: Number(await deps.getLatestUid(opts)) || 0, uidValidity: null };
+        return inboxService.getMailboxState(opts);
+    });
     const generateAIReply = deps.generateAIReply;
+    const chatHistory = deps.chatHistory;
     const nowFn = deps.now || (() => new Date());
     const log = deps.log || console;
+    const errorBackoffMs = deps.errorBackoffMs != null ? deps.errorBackoffMs : ERROR_BACKOFF_MS;
 
     const morningEnabled = deps.morningEnabled != null ? deps.morningEnabled : envFlag('GMAIL_MORNING_BRIEF_ENABLED', true);
     const updatesEnabled = deps.updatesEnabled != null ? deps.updatesEnabled : envFlag('GMAIL_UPDATES_ENABLED', true);
@@ -103,9 +119,13 @@ function createMailScheduler(deps = {}) {
     let timers = [];
     let started = false;
     let busy = false;
-    let cursor = loadCursor(cursorFile) || { lastUid: null, seeded: false, lastMorningDate: '' };
+    let cursor = loadCursor(cursorFile) || { lastUid: null, seeded: false, lastMorningDate: '', uidValidity: null };
 
     function persist() { saveCursor(cursorFile, cursor); }
+
+    function dropTimer(handle) {
+        timers = timers.filter(t => t !== handle);
+    }
 
     async function withLock(fn) {
         if (busy) return null;
@@ -114,12 +134,21 @@ function createMailScheduler(deps = {}) {
     }
 
     async function seedIfNeeded() {
-        if (cursor.seeded && Number.isFinite(Number(cursor.lastUid))) return cursor;
-        const uid = Number(await latestUid()) || 0;
-        cursor = { ...cursor, lastUid: uid, seeded: true };
+        const meta = await mailboxState();
+        const latest = Number(meta && meta.latestUid) || 0;
+        const validity = meta && meta.uidValidity != null ? String(meta.uidValidity) : null;
+        const validityChanged = Boolean(cursor.seeded && cursor.uidValidity && validity && String(cursor.uidValidity) !== validity);
+        if (cursor.seeded && Number.isFinite(Number(cursor.lastUid)) && !validityChanged) {
+            if (validity && !cursor.uidValidity) {
+                cursor.uidValidity = validity;
+                persist();
+            }
+            return { cursor, validityChanged: false };
+        }
+        cursor = { ...cursor, lastUid: latest, seeded: true, uidValidity: validity };
         persist();
-        log.log(`[MAIL SCHED] seeded inbox cursor at UID ${uid} (no historical flood)`);
-        return cursor;
+        log.log(`[MAIL SCHED] seeded inbox cursor at UID ${latest}${validityChanged ? ' after UIDVALIDITY change' : ''} (no historical flood)`);
+        return { cursor, validityChanged };
     }
 
     async function triageImportant(messages) {
@@ -128,7 +157,7 @@ function createMailScheduler(deps = {}) {
         if (typeof generateAIReply === 'function') {
             try {
                 const compact = inboxService.compactForPrompt(important);
-                const raw = await generateAIReply('inbox:morning', compact, 'Return ONLY JSON {"items":[{"n":1,"priority":"urgent|action","who":"","ids":"","date":"","summary":"","action":"","next":""}]} listing only important actionable mail.', 800);
+                const raw = await generateAIReply(MORNING_HISTORY_KEY, compact, 'Return ONLY JSON {"items":[{"n":1,"priority":"urgent|action","who":"","ids":"","date":"","summary":"","action":"","next":""}]} listing only important actionable mail.', 800);
                 const i = String(raw || '').indexOf('{'), j = String(raw || '').lastIndexOf('}');
                 if (i >= 0 && j > i) {
                     const parsed = JSON.parse(String(raw).slice(i, j + 1));
@@ -139,6 +168,8 @@ function createMailScheduler(deps = {}) {
                 }
             } catch (e) {
                 log.warn('[MAIL SCHED] morning triage AI failed:', e.message);
+            } finally {
+                if (chatHistory && typeof chatHistory.delete === 'function') chatHistory.delete(MORNING_HISTORY_KEY);
             }
         }
         return { important, triage: heuristicTriage(important) };
@@ -153,16 +184,18 @@ function createMailScheduler(deps = {}) {
             const dayAgo = nowFn().getTime() - 24 * 60 * 60 * 1000;
             const windowed = (recent || []).filter(m => !m.date || new Date(m.date).getTime() >= dayAgo);
             const { important, triage } = await triageImportant(windowed);
-            cursor.lastMorningDate = today;
-            persist();
             if (!important.length || !(triage.items && triage.items.length)) {
+                cursor.lastMorningDate = today;
+                persist();
                 log.log('[MAIL SCHED] morning brief: nothing important, staying quiet');
                 return { sent: false, reason: 'quiet', important: [] };
             }
             const surfaced = important;
-            if (mailInbox && mailInbox.rememberSurfaced) mailInbox.rememberSurfaced(surfaced, triage);
             const text = formatMorning(triage, surfaced);
             if (sendOwner) await sendOwner(ownerChat, text);
+            if (mailInbox && mailInbox.rememberSurfaced) mailInbox.rememberSurfaced(surfaced, triage);
+            cursor.lastMorningDate = today;
+            persist();
             log.log(`[MAIL SCHED] morning brief sent (${surfaced.length} important)`);
             return { sent: true, text, important: surfaced };
         });
@@ -171,21 +204,38 @@ function createMailScheduler(deps = {}) {
     async function runUpdateCheck({ force = false } = {}) {
         if (!updatesEnabled && !force) return { sent: false, reason: 'disabled' };
         return withLock(async () => {
-            await seedIfNeeded();
+            const seeded = await seedIfNeeded();
+            if (seeded && seeded.validityChanged) {
+                log.log('[MAIL SCHED] UIDVALIDITY changed; cursor re-seeded, staying quiet');
+                return { sent: false, reason: 'uidvalidity', messages: [], lastUid: cursor.lastUid };
+            }
             const since = Number(cursor.lastUid) || 0;
             const result = await fetchSince(since);
+            const validity = result && result.uidValidity != null ? String(result.uidValidity) : null;
+            if (cursor.uidValidity && validity && String(cursor.uidValidity) !== validity) {
+                const meta = await mailboxState();
+                cursor.lastUid = Number(meta && meta.latestUid) || 0;
+                cursor.uidValidity = validity || (meta && meta.uidValidity != null ? String(meta.uidValidity) : cursor.uidValidity);
+                cursor.seeded = true;
+                persist();
+                log.log('[MAIL SCHED] UIDVALIDITY changed; cursor re-seeded, staying quiet');
+                return { sent: false, reason: 'uidvalidity', messages: [], lastUid: cursor.lastUid };
+            }
+            if (validity && !cursor.uidValidity) cursor.uidValidity = validity;
             const latest = Math.max(since, Number(result.latestUid) || since);
             const fresh = (result.messages || []).filter(m => Number(m.uid) > since);
-            cursor.lastUid = latest;
-            persist();
             const visible = fresh.filter(m => !inboxService.isNoisy(m));
             if (!visible.length) {
+                cursor.lastUid = latest;
+                persist();
                 log.log('[MAIL SCHED] 2-hour update: no new mail, staying quiet');
                 return { sent: false, reason: 'quiet', messages: [], lastUid: cursor.lastUid };
             }
-            if (mailInbox && mailInbox.rememberSurfaced) mailInbox.rememberSurfaced(visible, { items: [] });
             const text = formatUpdate(visible);
             if (sendOwner) await sendOwner(ownerChat, text);
+            if (mailInbox && mailInbox.rememberSurfaced) mailInbox.rememberSurfaced(visible, { items: [] });
+            cursor.lastUid = latest;
+            persist();
             log.log(`[MAIL SCHED] 2-hour update sent (${visible.length} new)`);
             return { sent: true, text, messages: visible, lastUid: cursor.lastUid };
         });
@@ -199,17 +249,29 @@ function createMailScheduler(deps = {}) {
         timers = [];
     }
 
-    function scheduleMorning() {
-        if (!morningEnabled) return;
+    function scheduleMorning(delayOverride) {
+        if (!started || !morningEnabled) return;
         const tick = async () => {
-            try { await runMorningBrief(); } catch (e) { log.warn('[MAIL SCHED] morning brief failed:', e.message); }
-            scheduleMorning();
+            dropTimer(handle);
+            if (!started) return;
+            let failed = false;
+            try {
+                await runMorningBrief();
+            } catch (e) {
+                failed = true;
+                log.warn('[MAIL SCHED] morning brief failed:', e.message);
+            }
+            if (!started) return;
+            scheduleMorning(failed ? errorBackoffMs : undefined);
         };
-        const wait = msUntilNextMorning(nowFn(), morningTime);
-        const p = istParts(nowFn());
-        const target = parseHm(morningTime);
-        const dueNow = (p.hour * 60 + p.minute) >= (target.hour * 60 + target.minute) && cursor.lastMorningDate !== p.date;
-        timers.push(setTimeout(tick, dueNow ? 5000 : wait));
+        let wait = delayOverride != null ? delayOverride : msUntilNextMorning(nowFn(), morningTime);
+        if (delayOverride == null) {
+            const p = istParts(nowFn());
+            const catchUp = inMorningCatchupWindow(nowFn(), morningTime) && cursor.lastMorningDate !== p.date;
+            if (catchUp) wait = 5000;
+        }
+        var handle = setTimeout(tick, wait);
+        timers.push(handle);
     }
 
     async function start() {
@@ -219,6 +281,7 @@ function createMailScheduler(deps = {}) {
         scheduleMorning();
         if (updatesEnabled) {
             timers.push(setInterval(() => {
+                if (!started) return;
                 runUpdateCheck().catch(e => log.warn('[MAIL SCHED] update check failed:', e.message));
             }, updateEveryMs));
         }
@@ -237,6 +300,7 @@ function createMailScheduler(deps = {}) {
         seedIfNeeded,
         runMorningBrief,
         runUpdateCheck,
+        scheduleMorning,
         getCursor: () => ({ ...cursor }),
         isStarted: () => started,
         timerCount: () => timers.length
@@ -249,7 +313,10 @@ module.exports = {
     parseHm,
     istParts,
     msUntilNextMorning,
+    inMorningCatchupWindow,
     intervalMs,
     formatUpdate,
-    formatMorning
+    formatMorning,
+    ERROR_BACKOFF_MS,
+    MORNING_CATCHUP_MINS
 };
